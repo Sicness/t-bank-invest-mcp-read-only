@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import logging
 import os
 import re
 import ssl
@@ -42,6 +43,13 @@ CONNECT_ATTEMPTS = 6
 CONNECT_RETRY_DELAYS = (0.2, 0.5, 1, 1, 2)  # seconds before the 2nd, 3rd, ... attempt
 # Kept-alive connections are what get through reliably, so keep them longer than httpx's 5 s.
 KEEPALIVE_SECONDS = 60
+# TBANK_PROXY sends T-API requests, and only those, through a proxy: http://, https://,
+# socks5:// or socks5h:// (the proxy resolves the name). When the proxy cannot be reached or
+# cannot reach T-API, the request goes direct, and the proxy is not tried again for this long:
+# a laptop away from the network where the proxy lives keeps working without a config change.
+PROXY_RETRY_SECONDS = 300
+PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+
 # Failures where the request never reached the API.
 _NOT_SENT = (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)
 # A kept-alive connection the server had already closed fails like this at once. The same
@@ -52,6 +60,8 @@ _STALE_CONNECTION = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteErro
 # says in x-ratelimit-reset how many seconds of the minute are left. A request refused for
 # that reason is repeated once the minute is over, if that is no longer than this.
 RATE_LIMIT_WAIT_SECONDS = 60
+
+logger = logging.getLogger(__name__)
 
 mcp = FastMCP(
     "t-bank-invest-mcp-read-only",
@@ -215,17 +225,48 @@ def _ssl_context() -> ssl.SSLContext:
 
 
 _client: httpx.AsyncClient | None = None
+_proxy_client: httpx.AsyncClient | None = None
+_proxy_down_until = 0.0  # time.monotonic() before which the proxy is not tried
+
+
+def _new_client(proxy: str | None = None) -> httpx.AsyncClient:
+    kwargs: dict[str, Any] = {"proxy": proxy} if proxy else {}
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
+        limits=httpx.Limits(keepalive_expiry=KEEPALIVE_SECONDS),
+        verify=_ssl_context(),
+        **kwargs,
+    )
 
 
 def _get_client() -> httpx.AsyncClient:
+    """The direct client; standard proxy variables (HTTPS_PROXY, ALL_PROXY) still apply to it."""
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(
-            timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
-            limits=httpx.Limits(keepalive_expiry=KEEPALIVE_SECONDS),
-            verify=_ssl_context(),
-        )
+        _client = _new_client()
     return _client
+
+
+def _proxy_url() -> str | None:
+    """TBANK_PROXY, checked; None when it is not set."""
+    url = os.environ.get("TBANK_PROXY", "").strip()
+    if not url:
+        return None
+    scheme = url.split("://", 1)[0].lower() if "://" in url else ""
+    if scheme not in PROXY_SCHEMES:
+        raise ValueError(
+            "TBANK_PROXY must be a proxy URL starting with "
+            + ", ".join(f"{s}://" for s in PROXY_SCHEMES)
+            + f", such as socks5h://127.0.0.1:1080; got one starting with {scheme or 'no scheme'!r}."
+        )
+    return url
+
+
+def _get_proxy_client(url: str) -> httpx.AsyncClient:
+    global _proxy_client
+    if _proxy_client is None:
+        _proxy_client = _new_client(url)
+    return _proxy_client
 
 
 def _api_error(service: str, method: str, resp: httpx.Response) -> str:
@@ -279,14 +320,40 @@ def _rate_limit_reset(resp: httpx.Response) -> int | None:
 
 
 async def _post(service: str, method: str, url: str, headers: dict, body: dict) -> httpx.Response:
-    """POST once the request gets through; a lost handshake or a stale connection is retried."""
+    """POST through TBANK_PROXY if it is set and working, otherwise direct."""
+    global _proxy_down_until
+    proxy = _proxy_url()
+    if proxy and time.monotonic() >= _proxy_down_until:
+        try:
+            return await _send(_get_proxy_client(proxy), service, method, url, headers, body, via_proxy=True)
+        except (*_NOT_SENT, httpx.ProxyError) as e:
+            # Unreachable proxy, or one that cannot reach T-API: go direct, and leave the proxy
+            # alone for a while instead of paying for the failure on every call.
+            _proxy_down_until = time.monotonic() + PROXY_RETRY_SECONDS
+            logger.warning(
+                "TBANK_PROXY failed (%s); going direct, next proxy try in %d s",
+                type(e).__name__, PROXY_RETRY_SECONDS,
+            )
+    return await _send(_get_client(), service, method, url, headers, body)
+
+
+async def _send(
+    client: httpx.AsyncClient, service: str, method: str, url: str, headers: dict, body: dict,
+    *, via_proxy: bool = False,
+) -> httpx.Response:
+    """POST once the request gets through; a lost handshake or a stale connection is retried.
+
+    Through the proxy a failure to connect is not retried here: the caller goes direct instead.
+    """
     for attempt in range(1, CONNECT_ATTEMPTS + 1):
         started = time.monotonic()
         try:
-            return await _get_client().post(url, headers=headers, json=body)
+            return await client.post(url, headers=headers, json=body)
         except httpx.RequestError as e:
             quick = time.monotonic() - started < CONNECT_TIMEOUT_SECONDS
-            retry = isinstance(e, _NOT_SENT) or (isinstance(e, _STALE_CONNECTION) and quick)
+            retry = (isinstance(e, _NOT_SENT) and not via_proxy) or (
+                isinstance(e, _STALE_CONNECTION) and quick
+            )
             if not retry or attempt == CONNECT_ATTEMPTS:
                 raise type(e)(_transport_error(service, method, e, _get_token())) from None
         await asyncio.sleep(CONNECT_RETRY_DELAYS[min(attempt, len(CONNECT_RETRY_DELAYS)) - 1])

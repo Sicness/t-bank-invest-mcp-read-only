@@ -13,8 +13,12 @@ from tbank_invest_mcp.server import BASE_URL, SERVICE_PREFIX, _call
 def reset_client():
     """_call() reuses one module-level client; drop it so each test gets its mock."""
     server._client = None
+    server._proxy_client = None
+    server._proxy_down_until = 0.0
     yield
     server._client = None
+    server._proxy_client = None
+    server._proxy_down_until = 0.0
 
 
 def _make_mock_response(data: dict, status_code: int = 200):
@@ -272,6 +276,116 @@ class TestCallRetriesLostConnections:
 
     def test_handshake_has_its_own_short_timeout(self):
         client = server._get_client()
+        assert client.timeout.connect == server.CONNECT_TIMEOUT_SECONDS
+        assert client.timeout.read == server.TIMEOUT_SECONDS
+
+
+class TestCallProxy:
+    """TBANK_PROXY: T-API requests go through it, and direct when it fails."""
+
+    PROXY = "socks5h://127.0.0.1:1080"
+
+    @staticmethod
+    def _ok(tag="ok"):
+        response = httpx.Response(200, json={"via": tag})
+        response.request = httpx.Request("POST", BASE_URL)
+        return response
+
+    @staticmethod
+    def _clients(proxied, direct):
+        """httpx.AsyncClient stand-in: the proxied mock for a client made with proxy=, else direct."""
+        made = []
+
+        def factory(*args, **kwargs):
+            made.append(kwargs.get("proxy"))
+            return proxied if kwargs.get("proxy") else direct
+        return factory, made
+
+    async def test_without_the_variable_requests_go_direct(self):
+        direct = AsyncMock()
+        direct.post.return_value = self._ok("direct")
+        factory, made = self._clients(AsyncMock(), direct)
+        with patch("httpx.AsyncClient", side_effect=factory):
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "direct"}
+        assert made == [None]
+
+    async def test_requests_go_through_the_proxy(self, monkeypatch):
+        monkeypatch.setenv("TBANK_PROXY", self.PROXY)
+        proxied, direct = AsyncMock(), AsyncMock()
+        proxied.post.return_value = self._ok("proxy")
+        factory, made = self._clients(proxied, direct)
+        with patch("httpx.AsyncClient", side_effect=factory):
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "proxy"}
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "proxy"}
+        assert made == [self.PROXY]  # one client, reused
+        direct.post.assert_not_awaited()
+
+    @pytest.mark.parametrize("failure", [
+        httpx.ConnectError("[Errno 61] Connection refused"),  # nothing listens where the proxy was
+        httpx.ConnectTimeout(""),  # no such host on this network
+        httpx.ProxyError("Connection refused by destination"),  # the proxy cannot reach T-API
+    ])
+    async def test_a_failing_proxy_falls_back_to_direct_at_once(self, monkeypatch, failure):
+        monkeypatch.setenv("TBANK_PROXY", self.PROXY)
+        proxied, direct = AsyncMock(), AsyncMock()
+        proxied.post.side_effect = failure
+        direct.post.return_value = self._ok("direct")
+        factory, _ = self._clients(proxied, direct)
+        with patch("httpx.AsyncClient", side_effect=factory), \
+                patch.object(server.asyncio, "sleep", AsyncMock()) as sleep:
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "direct"}
+        assert proxied.post.await_count == 1  # no retries through a proxy that is not there
+        sleep.assert_not_awaited()
+
+    async def test_a_failed_proxy_is_left_alone_for_a_while_then_tried_again(self, monkeypatch):
+        monkeypatch.setenv("TBANK_PROXY", self.PROXY)
+        proxied, direct = AsyncMock(), AsyncMock()
+        proxied.post.side_effect = [httpx.ConnectError("refused"), self._ok("proxy")]
+        direct.post.return_value = self._ok("direct")
+        factory, _ = self._clients(proxied, direct)
+        now = [1000.0]
+        with patch("httpx.AsyncClient", side_effect=factory), \
+                patch.object(server.time, "monotonic", lambda: now[0]):
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "direct"}
+            now[0] += server.PROXY_RETRY_SECONDS - 1
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "direct"}
+            assert proxied.post.await_count == 1
+            now[0] += 2
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "proxy"}
+        assert proxied.post.await_count == 2
+
+    async def test_a_stale_connection_to_the_proxy_is_retried_through_it(self, monkeypatch):
+        monkeypatch.setenv("TBANK_PROXY", self.PROXY)
+        proxied, direct = AsyncMock(), AsyncMock()
+        proxied.post.side_effect = [httpx.RemoteProtocolError("Server disconnected"), self._ok("proxy")]
+        factory, _ = self._clients(proxied, direct)
+        with patch("httpx.AsyncClient", side_effect=factory), patch.object(server.asyncio, "sleep", AsyncMock()):
+            assert await _call("UsersService", "GetAccounts", {}) == {"via": "proxy"}
+        direct.post.assert_not_awaited()
+
+    async def test_an_api_error_through_the_proxy_is_not_a_reason_to_go_direct(self, monkeypatch):
+        monkeypatch.setenv("TBANK_PROXY", self.PROXY)
+        proxied, direct = AsyncMock(), AsyncMock()
+        response = httpx.Response(404, json={"message": "Instrument not found", "description": "50002"})
+        response.request = httpx.Request("POST", BASE_URL)
+        proxied.post.return_value = response
+        factory, _ = self._clients(proxied, direct)
+        with patch("httpx.AsyncClient", side_effect=factory):
+            with pytest.raises(httpx.HTTPStatusError, match="Instrument not found"):
+                await _call("InstrumentsService", "GetInstrumentBy", {})
+        direct.post.assert_not_awaited()
+
+    @pytest.mark.parametrize("value", [
+        "user:secret@proxy.lan:1080", "socks4://user:secret@proxy.lan:1080", "ftp://user:secret@proxy.lan",
+    ])
+    async def test_a_malformed_proxy_is_named_without_echoing_it(self, monkeypatch, value):
+        monkeypatch.setenv("TBANK_PROXY", value)
+        with pytest.raises(ValueError, match="TBANK_PROXY must be a proxy URL") as exc_info:
+            await _call("UsersService", "GetAccounts", {})
+        assert "secret" not in str(exc_info.value)  # a proxy URL may carry a password
+
+    def test_the_proxied_client_is_configured_like_the_direct_one(self):
+        client = server._get_proxy_client(self.PROXY)
         assert client.timeout.connect == server.CONNECT_TIMEOUT_SECONDS
         assert client.timeout.read == server.TIMEOUT_SECONDS
 

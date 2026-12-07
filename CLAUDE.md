@@ -23,7 +23,7 @@ t-bank-invest-mcp-read-only       # run over stdio (same as python -m tbank_inve
 mcp dev src/tbank_invest_mcp/server.py   # run under the MCP Inspector
 ```
 
-The server reads the token from the environment only; it does not load `.env` (`.env.example` just documents the variable). No linter or formatter is configured. CI (`.github/workflows/tests.yml`) runs `pytest --tb=short -q -x` on Python 3.11–3.13 for pushes and PRs to `main`, plus once against the oldest `mcp` version the package claims to support.
+The server reads the token (and the optional `TBANK_PROXY`) from the environment only; it does not load `.env` (`.env.example` just documents the variable). No linter or formatter is configured. CI (`.github/workflows/tests.yml`) runs `pytest --tb=short -q -x` on Python 3.11–3.13 for pushes and PRs to `main`, plus once against the oldest `mcp` version the package claims to support.
 
 ## Architecture
 
@@ -39,7 +39,7 @@ Everything is in `src/tbank_invest_mcp/server.py`, top to bottom: constants → 
 | `_ssl_context()` / `_get_client()` | pinned-CA TLS context; lazily created module-level client: `TIMEOUT_SECONDS` for a request, `CONNECT_TIMEOUT_SECONDS` for a handshake, kept-alive connections for `KEEPALIVE_SECONDS` |
 | `read_only_tool(fn)` | the only way a tool is registered: `readOnlyHint`, dedented docstring as description, text-only output |
 | `_call(service, method, body)` | the only place that does HTTP; returns `.json()`, or re-raises the httpx error with a text written for the model: `_api_error(...)` for an HTTP status, `_transport_error(...)` for a timeout or network failure. A 429 is waited out and repeated once (`_rate_limit_reset`, `RATE_LIMIT_WAIT_SECONDS`) |
-| `_post(service, method, url, headers, body)` | one POST that got through: a request that never reached the API (`_NOT_SENT`) or failed at once on a stale kept-alive connection (`_STALE_CONNECTION`) is sent again, up to `CONNECT_ATTEMPTS` with `CONNECT_RETRY_DELAYS`. Some networks drop about half of new connections to T-API (seen from a foreign exit address); a read timeout or a gateway closing a slow request is not repeated |
+| `_post(service, method, url, headers, body)` / `_send(...)` | `_post` picks the route: through `TBANK_PROXY` (`_proxy_url()`, `_get_proxy_client()`) unless it failed within `PROXY_RETRY_SECONDS`, else direct; a proxy that cannot be reached or cannot reach T-API (`_NOT_SENT`, `httpx.ProxyError`) sends the same request direct at once. `_send` is one POST that got through: a request that never reached the API (`_NOT_SENT`) or failed at once on a stale kept-alive connection (`_STALE_CONNECTION`) is sent again, up to `CONNECT_ATTEMPTS` with `CONNECT_RETRY_DELAYS`. Some networks drop about half of new connections to T-API (seen from a foreign exit address); a read timeout or a gateway closing a slow request is not repeated |
 | `_api_error(service, method, resp)` | the error line the model reads: HTTP status, method, the API's `message` and error code |
 | `_transport_error(service, method, exc, token)` | the same for failures with no HTTP status; httpx timeouts have an empty message, and the token is masked in whatever the error quotes |
 | `_ts(dt)` / `_parse_date(s, default, end_of_day=False)` | UTC datetime ↔ RFC 3339; accepts any ISO 8601 form, the ones the API sends included (fractions of a second, `Z`, an offset — converted to UTC); `end_of_day=True` turns a bare date into 23:59:59 of that day |
@@ -130,7 +130,7 @@ Semantic versioning applies to the tool contract: minor for new tools and parame
 
 ## Dependencies
 
-Runtime: `mcp[cli]>=1.14.0,<2`, `httpx>=0.27.0`, `certifi`. The floor is real: on older releases FastMCP cannot register tools from a module that uses `from __future__ import annotations`, so the server fails on import; CI runs the suite against exactly that version. The `<2` cap is deliberate: mcp 2.x removed `mcp.server.fastmcp` (`FastMCP` became `MCPServer`) and there is no lockfile, so without the cap a fresh install fails on import. Moving to the v2 API is a separate change. Test extra: `pytest>=8.0`, `pytest-asyncio>=0.23`. Build backend: `hatchling`. Python ≥ 3.11.
+Runtime: `mcp[cli]>=1.14.0,<2`, `httpx[socks]>=0.27.0` (the extra pulls in `socksio` for `TBANK_PROXY=socks5h://...`), `certifi`. The floor is real: on older releases FastMCP cannot register tools from a module that uses `from __future__ import annotations`, so the server fails on import; CI runs the suite against exactly that version. The `<2` cap is deliberate: mcp 2.x removed `mcp.server.fastmcp` (`FastMCP` became `MCPServer`) and there is no lockfile, so without the cap a fresh install fails on import. Moving to the v2 API is a separate change. Test extra: `pytest>=8.0`, `pytest-asyncio>=0.23`. Build backend: `hatchling`. Python ≥ 3.11.
 
 ## Related project: `invest`
 
