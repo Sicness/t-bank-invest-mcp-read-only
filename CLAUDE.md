@@ -130,7 +130,7 @@ Semantic versioning applies to the tool contract: minor for new tools and parame
 
 ## Dependencies
 
-Runtime: `mcp[cli]>=1.14.0,<2`, `httpx[socks]>=0.27.0` (the extra pulls in `socksio` for `TBANK_PROXY=socks5h://...`), `certifi`. The floor is real: on older releases FastMCP cannot register tools from a module that uses `from __future__ import annotations`, so the server fails on import; CI runs the suite against exactly that version. The `<2` cap is deliberate: mcp 2.x removed `mcp.server.fastmcp` (`FastMCP` became `MCPServer`) and there is no lockfile, so without the cap a fresh install fails on import. Moving to the v2 API is a separate change. Test extra: `pytest>=8.0`, `pytest-asyncio>=0.23`. Build backend: `hatchling`. Python ≥ 3.11.
+Runtime: `mcp[cli]>=1.21.1,<2`, `httpx[socks]>=0.27.0` (the extra pulls in `socksio` for `TBANK_PROXY=socks5h://...`), `certifi`. The floor is real: on releases before 1.14.0 FastMCP cannot register tools from a module that uses `from __future__ import annotations`, and releases up to 1.21.0 import `eval_type_backport` from pydantic internals, which pydantic 2.14 removed — with a current pydantic either fails on import. CI runs the suite against exactly the floor version. The `<2` cap is deliberate: mcp 2.x removed `mcp.server.fastmcp` (`FastMCP` became `MCPServer`) and there is no lockfile, so without the cap a fresh install fails on import. Moving to the v2 API is a separate change. Test extra: `pytest>=8.0`, `pytest-asyncio>=0.23`. Build backend: `hatchling`. Python ≥ 3.11.
 
 ## Related project: `invest`
 
