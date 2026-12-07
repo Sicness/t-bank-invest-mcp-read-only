@@ -36,9 +36,10 @@ Everything is in `src/tbank_invest_mcp/server.py`, top to bottom: constants → 
 | Helper | Purpose |
 |---|---|
 | `_get_token()` / `_headers()` | Bearer auth from `TBANK_INVEST_TOKEN`, stripped of surrounding whitespace; raises `ValueError` if unset or malformed, without echoing the value |
-| `_ssl_context()` / `_get_client()` | pinned-CA TLS context; lazily created module-level client (`TIMEOUT_SECONDS`) |
+| `_ssl_context()` / `_get_client()` | pinned-CA TLS context; lazily created module-level client: `TIMEOUT_SECONDS` for a request, `CONNECT_TIMEOUT_SECONDS` for a handshake, kept-alive connections for `KEEPALIVE_SECONDS` |
 | `read_only_tool(fn)` | the only way a tool is registered: `readOnlyHint`, dedented docstring as description, text-only output |
 | `_call(service, method, body)` | the only place that does HTTP; returns `.json()`, or re-raises the httpx error with a text written for the model: `_api_error(...)` for an HTTP status, `_transport_error(...)` for a timeout or network failure. A 429 is waited out and repeated once (`_rate_limit_reset`, `RATE_LIMIT_WAIT_SECONDS`) |
+| `_post(service, method, url, headers, body)` | one POST that got through: a request that never reached the API (`_NOT_SENT`) or failed at once on a stale kept-alive connection (`_STALE_CONNECTION`) is sent again, up to `CONNECT_ATTEMPTS` with `CONNECT_RETRY_DELAYS`. Some networks drop about half of new connections to T-API (seen from a foreign exit address); a read timeout or a gateway closing a slow request is not repeated |
 | `_api_error(service, method, resp)` | the error line the model reads: HTTP status, method, the API's `message` and error code |
 | `_transport_error(service, method, exc, token)` | the same for failures with no HTTP status; httpx timeouts have an empty message, and the token is masked in whatever the error quotes |
 | `_ts(dt)` / `_parse_date(s, default, end_of_day=False)` | UTC datetime ↔ RFC 3339; accepts any ISO 8601 form, the ones the API sends included (fractions of a second, `Z`, an offset — converted to UTC); `end_of_day=True` turns a bare date into 23:59:59 of that day |

@@ -33,6 +33,21 @@ CA_FILE = Path(__file__).parent / "certs" / "russian_trusted_root_ca.pem"
 CA_SHA256 = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 
 TIMEOUT_SECONDS = 30
+# Some networks lose part of the new connections to T-API: from a foreign exit address about
+# half of the TCP handshakes go unanswered, while the rest complete in a tenth of a second.
+# So a handshake gets a short timeout of its own and a request that never got through is
+# sent again on a new connection. Every call here is read-only, so repeating one is safe.
+CONNECT_TIMEOUT_SECONDS = 4
+CONNECT_ATTEMPTS = 6
+CONNECT_RETRY_DELAYS = (0.2, 0.5, 1, 1, 2)  # seconds before the 2nd, 3rd, ... attempt
+# Kept-alive connections are what get through reliably, so keep them longer than httpx's 5 s.
+KEEPALIVE_SECONDS = 60
+# Failures where the request never reached the API.
+_NOT_SENT = (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)
+# A kept-alive connection the server had already closed fails like this at once. The same
+# errors after a long wait mean the gateway gave up on a slow request (it does at 30 s when
+# the API is busy), and sending it again would only double the wait — so only quick ones.
+_STALE_CONNECTION = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 # The API counts requests per minute and per service (200 for most, 50 for UsersService) and
 # says in x-ratelimit-reset how many seconds of the minute are left. A request refused for
 # that reason is repeated once the minute is over, if that is no longer than this.
@@ -205,7 +220,11 @@ _client: httpx.AsyncClient | None = None
 def _get_client() -> httpx.AsyncClient:
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(timeout=TIMEOUT_SECONDS, verify=_ssl_context())
+        _client = httpx.AsyncClient(
+            timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
+            limits=httpx.Limits(keepalive_expiry=KEEPALIVE_SECONDS),
+            verify=_ssl_context(),
+        )
     return _client
 
 
@@ -237,7 +256,12 @@ def _api_error(service: str, method: str, resp: httpx.Response) -> str:
 
 def _transport_error(service: str, method: str, exc: httpx.RequestError, token: str) -> str:
     """What went wrong before any HTTP status arrived: a timeout or a network failure."""
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, httpx.ConnectTimeout):
+        detail = (
+            f"no connection within {CONNECT_TIMEOUT_SECONDS} seconds in {CONNECT_ATTEMPTS} attempts;"
+            " the network is dropping connections to T-Bank or T-Bank is down"
+        )
+    elif isinstance(exc, httpx.TimeoutException):
         # httpx gives timeouts an empty message.
         detail = f"no answer within {TIMEOUT_SECONDS} seconds; the request can be retried"
     else:
@@ -254,14 +278,26 @@ def _rate_limit_reset(resp: httpx.Response) -> int | None:
         return None
 
 
+async def _post(service: str, method: str, url: str, headers: dict, body: dict) -> httpx.Response:
+    """POST once the request gets through; a lost handshake or a stale connection is retried."""
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        started = time.monotonic()
+        try:
+            return await _get_client().post(url, headers=headers, json=body)
+        except httpx.RequestError as e:
+            quick = time.monotonic() - started < CONNECT_TIMEOUT_SECONDS
+            retry = isinstance(e, _NOT_SENT) or (isinstance(e, _STALE_CONNECTION) and quick)
+            if not retry or attempt == CONNECT_ATTEMPTS:
+                raise type(e)(_transport_error(service, method, e, _get_token())) from None
+        await asyncio.sleep(CONNECT_RETRY_DELAYS[min(attempt, len(CONNECT_RETRY_DELAYS)) - 1])
+    raise AssertionError("unreachable")
+
+
 async def _call(service: str, method: str, body: dict[str, Any] | None = None) -> dict:
     url = f"{BASE_URL}/{SERVICE_PREFIX}.{service}/{method}"
     headers = _headers()
     for attempt in (1, 2):
-        try:
-            resp = await _get_client().post(url, headers=headers, json=body or {})
-        except httpx.RequestError as e:
-            raise type(e)(_transport_error(service, method, e, _get_token())) from None
+        resp = await _post(service, method, url, headers, body or {})
         # Out of requests for this minute: wait for the next one, once.
         wait = _rate_limit_reset(resp) if resp.status_code == 429 and attempt == 1 else None
         if wait is None or wait > RATE_LIMIT_WAIT_SECONDS:

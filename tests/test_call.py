@@ -167,7 +167,7 @@ class TestCallTransportErrors:
     async def _error(exc: Exception, expected: type[Exception]) -> Exception:
         client = AsyncMock()
         client.post.side_effect = exc
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("httpx.AsyncClient", return_value=client), patch.object(server.asyncio, "sleep", AsyncMock()):
             with pytest.raises(expected) as exc_info:
                 await _call("MarketDataService", "GetTradingStatus", {})
         return exc_info.value
@@ -184,6 +184,10 @@ class TestCallTransportErrors:
         error = await self._error(httpx.ConnectTimeout(""), httpx.ConnectTimeout)
         assert "ConnectTimeout" in str(error)
         assert isinstance(error, httpx.TimeoutException)
+
+    async def test_connect_timeout_says_how_long_and_how_often(self):
+        error = await self._error(httpx.ConnectTimeout(""), httpx.ConnectTimeout)
+        assert "no connection within 4 seconds in 6 attempts" in str(error)
 
     async def test_network_error_keeps_its_details(self):
         error = await self._error(httpx.ConnectError("Name or service not known"), httpx.ConnectError)
@@ -203,6 +207,73 @@ class TestCallTransportErrors:
     async def test_error_without_details(self):
         error = await self._error(httpx.ReadError(""), httpx.ReadError)
         assert str(error).endswith("failed (ReadError): no details")
+
+
+class TestCallRetriesLostConnections:
+    """New connections get dropped on some networks: a request that never got through is resent."""
+
+    @staticmethod
+    def _ok():
+        response = httpx.Response(200, json={"ok": True})
+        response.request = httpx.Request("POST", BASE_URL)
+        return response
+
+    async def test_a_dropped_handshake_is_retried(self):
+        client = AsyncMock()
+        client.post.side_effect = [httpx.ConnectTimeout(""), httpx.ConnectTimeout(""), self._ok()]
+        with patch("httpx.AsyncClient", return_value=client), \
+                patch.object(server.asyncio, "sleep", AsyncMock()) as sleep:
+            assert await _call("UsersService", "GetAccounts", {}) == {"ok": True}
+        assert client.post.await_count == 3
+        assert [c.args[0] for c in sleep.await_args_list] == [0.2, 0.5]
+
+    async def test_a_stale_kept_alive_connection_is_retried(self):
+        client = AsyncMock()
+        client.post.side_effect = [httpx.RemoteProtocolError("Server disconnected"), self._ok()]
+        with patch("httpx.AsyncClient", return_value=client), patch.object(server.asyncio, "sleep", AsyncMock()):
+            assert await _call("UsersService", "GetAccounts", {}) == {"ok": True}
+        assert client.post.await_count == 2
+
+    async def test_gives_up_after_the_last_attempt(self):
+        client = AsyncMock()
+        client.post.side_effect = httpx.ConnectTimeout("")
+        with patch("httpx.AsyncClient", return_value=client), patch.object(server.asyncio, "sleep", AsyncMock()):
+            with pytest.raises(httpx.ConnectTimeout):
+                await _call("UsersService", "GetAccounts", {})
+        assert client.post.await_count == server.CONNECT_ATTEMPTS
+
+    async def test_a_gateway_giving_up_on_a_slow_request_is_not_repeated(self):
+        client = AsyncMock()
+        client.post.side_effect = httpx.RemoteProtocolError("Server disconnected")
+        clock = iter([0.0, 30.0])
+        with patch("httpx.AsyncClient", return_value=client), \
+                patch.object(server.asyncio, "sleep", AsyncMock()), \
+                patch.object(server.time, "monotonic", lambda: next(clock)):
+            with pytest.raises(httpx.RemoteProtocolError):
+                await _call("UsersService", "GetAccounts", {})
+        assert client.post.await_count == 1
+
+    async def test_a_read_timeout_is_not_repeated(self):
+        # The request reached the API; another 30 s wait would only make the tool call longer.
+        client = AsyncMock()
+        client.post.side_effect = httpx.ReadTimeout("")
+        with patch("httpx.AsyncClient", return_value=client), patch.object(server.asyncio, "sleep", AsyncMock()):
+            with pytest.raises(httpx.ReadTimeout):
+                await _call("UsersService", "GetAccounts", {})
+        assert client.post.await_count == 1
+
+    async def test_a_broken_request_is_not_repeated(self):
+        client = AsyncMock()
+        client.post.side_effect = httpx.LocalProtocolError("Illegal header value")
+        with patch("httpx.AsyncClient", return_value=client), patch.object(server.asyncio, "sleep", AsyncMock()):
+            with pytest.raises(httpx.LocalProtocolError):
+                await _call("UsersService", "GetAccounts", {})
+        assert client.post.await_count == 1
+
+    def test_handshake_has_its_own_short_timeout(self):
+        client = server._get_client()
+        assert client.timeout.connect == server.CONNECT_TIMEOUT_SECONDS
+        assert client.timeout.read == server.TIMEOUT_SECONDS
 
 
 class TestCallRateLimit:

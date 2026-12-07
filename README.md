@@ -68,9 +68,22 @@ claude mcp add t-bank-invest -e TBANK_INVEST_TOKEN=your_token_here -- uvx t-bank
 
 ### Конкретная версия
 
-`uvx` берёт последнюю версию с PyPI и обновляется сам. Чтобы закрепить версию, укажите её после имени — `t-bank-invest-mcp-read-only@1.0.0`; что менялось от версии к версии — в [истории изменений](https://github.com/Sicness/t-bank-invest-mcp-read-only/blob/main/CHANGELOG.md).
+`uvx` берёт последнюю версию с PyPI и обновляется сам. Чтобы закрепить версию, укажите её после имени — `t-bank-invest-mcp-read-only@1.0.1`; что менялось от версии к версии — в [истории изменений](https://github.com/Sicness/t-bank-invest-mcp-read-only/blob/main/CHANGELOG.md).
 
 Ещё не выпущенное состояние ветки `main`: `uvx --from git+https://github.com/Sicness/t-bank-invest-mcp-read-only t-bank-invest-mcp-read-only`.
+
+### Через прокси
+
+Сервер берёт прокси из стандартных переменных окружения (`HTTPS_PROXY`, `ALL_PROXY`). Это помогает, если до T-Bank нестабильно доходят соединения: например, через зарубежный VPN T-Bank часть соединений отбрасывает. Для SOCKS нужен пакет `socksio` и схема `socks5h://` — с ней адреса разрешает прокси, а `uvx` скачивает пакеты через него же:
+
+```json
+"command": "uvx",
+"args": ["--with", "socksio", "t-bank-invest-mcp-read-only"],
+"env": {
+  "TBANK_INVEST_TOKEN": "your_token_here",
+  "ALL_PROXY": "socks5h://127.0.0.1:1080"
+}
+```
 
 ### Установка из исходников
 
